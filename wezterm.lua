@@ -5,7 +5,7 @@
 -- 2) 快捷键分屏 + 鼠标点击分屏菜单
 -- 3) 窗格位置交换（可视化选择）与整体轮换
 -- 4) 窗口内点击（Ctrl+Shift+单击 / Ctrl+,）打开「设置中心」，全部用 UI 配置
--- 5) 标签页重命名（F2，或设置中心 → 标签页）
+-- 5) 标签页重命名（F2，或设置中心第一层 r）
 --
 -- 运行时数据（不放进本文件，避免污染配置）：
 --   ~/.config/wezterm/settings.lua    由 UI 写入的外观 / 行为设置
@@ -351,17 +351,37 @@ end
 
 -- 配置项“序号”快捷键（WezTerm 的 alphabet 机制）：数字优先，字母里跳过 h / l / g
 -- ——h 留给“上一级”，l / g / G 留给 vim 风格的按键，避免序号和它们撞车。
+-- 菜单项可以带 key = 'x' 指定固定字母（如 n 新建 / r 重命名 / x 关闭 / d 导航 / i 关于），
+-- 指定了的优先占位，后面的自动序号跳过这些字母（按用户的规矩：快捷键优先于序号）。
+-- key = false 表示「这一项不安排快捷键」（如首页最下方的“退出设置中心”）。
+-- WezTerm 的 alphabet 允许比 choices 短：字母表是按下标一一对应的前缀，
+-- 所以只要把不要快捷键的项放在最后，砍掉尾部就是天然“没有序号”。
 local QUICK_POOL = '123456789abcdefijkmnopqrstuvwxyz'
 
 local function quick_alphabet(choices)
   if #choices == 0 or #choices > #QUICK_POOL + 1 then return nil end
+  local used = { h = true } -- h 固定留给「返回上一层」
   local out, n = {}, 0
   for _, c in ipairs(choices) do
+    if c.key == false then break end
     if c.id == 'back' then
       out[#out + 1] = 'h'
+    elseif type(c.key) == 'string' and #c.key == 1 and not used[c.key] then
+      used[c.key] = true
+      out[#out + 1] = c.key
     else
-      n = n + 1
-      out[#out + 1] = QUICK_POOL:sub(n, n)
+      local picked
+      while n <= #QUICK_POOL do
+        n = n + 1
+        local cand = QUICK_POOL:sub(n, n)
+        if cand ~= '' and not used[cand] then
+          used[cand] = true
+          picked = cand
+          break
+        end
+      end
+      if not picked then break end
+      out[#out + 1] = picked
     end
   end
   return table.concat(out)
@@ -825,6 +845,15 @@ local function clamp(v, lo, hi)
   return v
 end
 
+-- 标签最小宽度：预设档位（行序写死）+ 显示文案（外观页和页内都要用，所以提前定义）
+local TAB_MIN_WIDTHS = { 6, 8, 10, 12, 16, 20 }
+
+local function tab_min_width_text()
+  local v = tonumber(settings.tab_min_width) or 0
+  if v <= 0 then return '默认（不设置）' end
+  return string.format('%d 格', v)
+end
+
 -- 外观相关的每一项做成“专属页”，页内第一行放最常用的动作（浮层重开时光标必在第一行，
 -- 这版没有预设选中项参数）。所有页面的行序写死，任何调整都不重排。
 local function fmt_num(v) return string.format('%g', v) end
@@ -972,6 +1001,7 @@ function UI.appearance(window, pane)
     { id = 'theme', label = '› 主题配色：' .. settings.color_scheme },
     { id = 'bg', label = '› 背景图：' .. (settings.background_image == '' and '未设置' or settings.background_image) },
     { id = 'size', label = '› 窗口大小：' .. size_text(settings.initial_cols, settings.initial_rows) .. '（新窗口）' },
+    { id = 'minw', label = '› 标签最小宽度：' .. tab_min_width_text() },
     { id = 'back', label = '‹ 返回设置中心' },
   }, function(w, p, id)
     if id == 'font' then
@@ -984,6 +1014,8 @@ function UI.appearance(window, pane)
       return UI.background(w, p)
     elseif id == 'size' then
       return UI.window_size(w, p)
+    elseif id == 'minw' then
+      return UI.tab_min_width(w, p)
     end
     return UI.home(w, p)
   end, nil, settings_cancel(UI.appearance))
@@ -1071,15 +1103,6 @@ local function tab_title_of(tab)
   return title
 end
 
--- 标签最小宽度：预设档位（行序写死）+ 显示文案
-local TAB_MIN_WIDTHS = { 6, 8, 10, 12, 16, 20 }
-
-local function tab_min_width_text()
-  local v = tonumber(settings.tab_min_width) or 0
-  if v <= 0 then return '默认（不设置）' end
-  return string.format('%d 格', v)
-end
-
 -- 标签最小宽度：WezTerm 没有这个选项，tab 的宽度跟着标题文本走，
 -- 所以唯一能“撑宽”的办法就是把标题用空格补到指定格数。返回 nil = 不接管，
 -- 由 WezTerm 自己算（所以“不设置”时观感和软件原样完全一致）。
@@ -1098,36 +1121,7 @@ wezterm.on('format-tab-title', function(tab, tabs, panes, cfg, hover, max_width)
   return pad_dw(title, cap)
 end)
 
-function UI.tabs(window, pane)
-  local tab = window:active_tab()
-  open_menu(window, pane, '标签页 · 当前标签：' .. (tab and tab_title_of(tab) or ''), {
-    { id = 'rename', label = '› 重命名当前标签' },
-    { id = 'new', label = '› 新建标签' },
-    { id = 'close', label = '› 关闭当前标签' },
-    { id = 'nav', label = '标签导航（可视化选择）' },
-    { id = 'minw', label = '› 标签最小宽度：' .. tab_min_width_text() },
-    { id = 'back', label = '‹ 返回设置中心' },
-  }, function(w, p, id)
-    if id == 'rename' then
-      open_prompt(w, p, '输入新的标签名（留空 + 回车 = 恢复自动标题）', function(w2, p2, line)
-        pcall(function() w2:active_tab():set_title(line) end)
-        reopen_menu(w2, p2, UI.tabs, 0)
-      end)
-    elseif id == 'new' then
-      w:perform_action(act.SpawnTab 'CurrentPaneDomain', p)
-    elseif id == 'close' then
-      w:perform_action(act.CloseCurrentTab { confirm = true }, p)
-    elseif id == 'nav' then
-      w:perform_action(act.ShowTabNavigator, p)
-    elseif id == 'minw' then
-      return UI.tab_min_width(w, p)
-    else
-      UI.home(w, p)
-    end
-  end, nil, settings_cancel(UI.tabs))
-end
-
--- 标签最小宽度：预设在档位上一格一格走，行序写死
+-- 标签最小宽度：预设在档位上一格一格走，行序写死（入口在外观设置里）
 function UI.tab_min_width(window, pane)
   local cur = tonumber(settings.tab_min_width) or 0
   local choices = {
@@ -1140,7 +1134,7 @@ function UI.tab_min_width(window, pane)
     }
   end
   choices[#choices + 1] = { id = 'custom', label = '› 自定义宽度（输入格数）…' }
-  choices[#choices + 1] = { id = 'back', label = '‹ 返回标签页设置' }
+  choices[#choices + 1] = { id = 'back', label = '‹ 返回外观设置' }
 
   local function apply(w, p, v)
     settings.tab_min_width = v
@@ -1152,7 +1146,7 @@ function UI.tab_min_width(window, pane)
   open_menu(window, pane,
     '标签最小宽度 · 当前 ' .. tab_min_width_text() .. '（标题短时用空格撑到这么宽）',
     choices, function(w, p, id)
-      if id == 'back' then return UI.tabs(w, p) end
+      if id == 'back' then return UI.appearance(w, p) end
       if id == 'default' then return apply(w, p, 0) end
       if id == 'custom' then
         open_prompt(w, p, '标签最小宽度（格数，4–40；留空回车 = 不设置）', function(w2, p2, line)
@@ -1232,8 +1226,9 @@ local GUIDE = {
   '拖拽说明：WezTerm 无拖拽分屏 API，用上面的方式等效替代',
   'SSH：Ctrl+Shift+S，主机存于 ~/.config/wezterm/ssh_hosts.lua',
   '标签：F2 重命名 ／ Ctrl+Shift+T 新建 ／ Ctrl+Shift+W 关闭',
+  '设置中心第一层：n 新建标签 ／ r 重命名 ／ x 关闭 ／ d 导航 ／ i 关于',
   '设置中心：Ctrl+, ／ Ctrl+Shift+单击 ／ 标签栏 + 按钮右键或中键',
-  '列表内：↑↓ 移动，数字/字母直选序号，Enter 进入，h 返回上一级',
+  '列表内：↑↓ 移动，数字/字母直选，Enter 进入，h 返回上一级',
   '想要 l / gg / G：快捷键配置 → 打开「vim 键菜单」',
   '所有黑字键位都能在「快捷键配置」里改，可一键恢复默认',
   '配置文件：~/.config/wezterm/wezterm.lua（改完按 Ctrl+Shift+Alt+L 重载）',
@@ -1308,17 +1303,23 @@ end
 
 function UI.home(window, pane)
   open_menu(window, pane, 'WezTerm 设置', {
+    -- 排布规矩：先全是“数字序号”的行，再把“字母快捷键”的行按顺序放在后面
     { id = 'ssh', label = '› SSH 主机管理' },
     { id = 'appearance', label = '› 外观（主题 / 字体 / 透明度 / 背景图）' },
     { id = 'behavior', label = '› 行为（标签栏 / 关闭确认 / 默认 Shell）' },
-    { id = 'tabs', label = '› 标签页（重命名 / 新建 / 关闭）' },
     { id = 'keys', label = '› 快捷键一览' },
     { id = 'shortcuts', label = '› 快捷键配置（可自定义 / 恢复默认）' },
     { id = 'guide', label = '› 使用说明' },
     { id = 'config_dir', label = '› 打开配置目录' },
     { id = 'reload', label = '› 重新加载配置' },
-    { id = 'about', label = '› 关于' },
-    { id = 'exit', label = '‹ 退出设置中心' },
+    -- 字母快捷键组（顺序固定）：r 重命名 / n 新建 / x 关闭 / d 导航 / i 关于
+    { id = 'tab_rename', key = 'r', label = '› 重命名当前标签' },
+    { id = 'tab_new', key = 'n', label = '› 新建标签' },
+    { id = 'tab_close', key = 'x', label = '› 关闭当前标签' },
+    { id = 'tab_nav', key = 'd', label = '› 标签导航（可视化选择）' },
+    { id = 'about', key = 'i', label = '› 关于' },
+    -- 最下方、且不分配任何序号/字母（key = false）：只能用 ↑↓ + Enter 或鼠标点
+    { id = 'exit', key = false, label = '‹ 退出设置中心' },
   }, function(w, p, id)
     if id == 'ssh' then
       UI.ssh(w, p)
@@ -1326,8 +1327,17 @@ function UI.home(window, pane)
       UI.appearance(w, p)
     elseif id == 'behavior' then
       UI.behavior(w, p)
-    elseif id == 'tabs' then
-      UI.tabs(w, p)
+    elseif id == 'tab_rename' then
+      open_prompt(w, p, '输入新的标签名（留空 + 回车 = 恢复自动标题）', function(w2, p2, line)
+        pcall(function() w2:active_tab():set_title(line) end)
+        reopen_menu(w2, p2, UI.home, 0)
+      end)
+    elseif id == 'tab_new' then
+      w:perform_action(act.SpawnTab 'CurrentPaneDomain', p)
+    elseif id == 'tab_close' then
+      w:perform_action(act.CloseCurrentTab { confirm = true }, p)
+    elseif id == 'tab_nav' then
+      w:perform_action(act.ShowTabNavigator, p)
     elseif id == 'keys' then
       UI.keys(w, p)
     elseif id == 'shortcuts' then
@@ -1740,7 +1750,11 @@ local SEARCH_ALIAS = {
   ssh = 'ssh zhuji zj 主机 连接',
   appearance = 'waiguan wg 外观 主题 字体 透明度 背景',
   behavior = 'xingwei xw 行为 标签栏 关闭确认 shell',
-  tabs = 'biaoqian bq 标签页 重命名 新建 关闭',
+  tabs = 'biaoqian bq 标签页 重命名 新建 关闭 导航',
+  tab_rename = 'chongmingming r 重命名 标签 名字',
+  tab_new = 'xinjian n 新建 标签',
+  tab_close = 'guanbi x 关闭 标签',
+  tab_nav = 'daohang d 导航 标签 切换',
   minw = 'kuandu kd zuixiao zx biaoqian bq 宽度 标签 最小 撑宽 minw',
   default = 'moren mr bu shezhi 默认 不设置',
   custom = 'zidingyi zdy 自定义 输入',
@@ -1996,9 +2010,9 @@ local function vim_screen(m)
     }
   else
     candidates = {
-      ' j/k 移动   1-9 直达   l 进入   h 返回   gg/G 首尾   / 搜索   q 退出 ',
-      ' j/k 移动   l 进入   h 返回   / 搜索   q 退出 ',
-      ' j/k   l   h   / 搜索   q ',
+      ' j/k 移动   字母/1-9 直达   l 进入   h 返回   gg/G 首尾   / 搜索   q 退出 ',
+      ' j/k 移动   字母 直达   l 进入   h 返回   / 搜索   q 退出 ',
+      ' j/k   字母   l   h   / 搜索   q ',
       ' j/k   l   h   /   q ',
     }
   end
@@ -2020,8 +2034,9 @@ local function vim_screen(m)
     if is_group(c) then
       put(top + 1 + i, left, fg_seq(t.dim) .. '\27[2m' .. cell_pad('  ' .. label_of(c), panel_w), nil, nil)
     else
-      -- 序号显示“可见位置”，跟数字键 1-9 的语义一致
-      local seq = vpos <= 9 and tostring(vpos) or ''
+      -- 序号列：菜单项自己指定了字母（n/r/x/d/i 这类）就显示字母并支持直选，
+      -- 其余的显示“可见位置”数字，跟 1-9 的语义一致
+      local seq = (type(c.key) == 'string' and #c.key == 1) and c.key or (vpos <= 9 and tostring(vpos) or '')
       local selected = (idx == m.idx)
       local body = string.format(' %2s %s %s', seq, selected and '▶' or ' ', label_of(c))
       -- 行尾固定两格：一个 › 表示还能进入，再一个空格收边；宽度按实际字符宽度算，避免错位
@@ -2295,6 +2310,16 @@ local function vim_char(ch, start_ok)
     local m = VIM
     if not m then return end
     if m.typing then return vim_type_ch(ch) end
+    -- 页面里显式给了字母快捷键的项（n 新建 / r 重命名 / x 关闭 / d 导航 / i 关于）：
+    -- 没在搜索输入状态时，字母优先当快捷键直接执行；其余字母才就地开始过滤
+    if start_ok then
+      for i, c in ipairs(m.choices) do
+        if c.key == ch then
+          m.pending_g = false
+          return vim_select(i)
+        end
+      end
+    end
     -- 没在输入状态时直接敲字母：就地开始实时过滤（已固定的关键词就接着往后加）
     if start_ok then
       m.typing = true
