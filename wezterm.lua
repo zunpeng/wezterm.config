@@ -108,6 +108,12 @@ local DEFAULT_SETTINGS = {
   window_background_opacity = 0.93,
   text_background_opacity = 1.0,
   background_image = '',
+  -- 新开窗口的默认大小（列 × 行）；WezTerm 改不了当前窗口尺寸，只对之后新开的窗口生效
+  initial_cols = 140,
+  initial_rows = 30,
+  -- 标签最小宽度（格）。0 = 不设置，完全用 WezTerm 自带规则（标题多宽 tab 就多宽，上限 tab_max_width）
+  -- WezTerm 没有 tab_min_width 这个选项，只能靠把标题补空格撑宽，见文件后部 format-tab-title
+  tab_min_width = 0,
   hide_tab_bar_if_only_one_tab = false,
   window_close_confirmation = 'AlwaysPrompt',
   default_shell = 'C:/Applications/Git/bin/bash.exe',
@@ -525,6 +531,9 @@ local function window_overrides()
     text_background_opacity = settings.text_background_opacity,
     hide_tab_bar_if_only_one_tab = settings.hide_tab_bar_if_only_one_tab,
   }
+  -- 标签最小宽度：0 时下发 16（= WezTerm 默认值），这样“改回不设置”也能立刻退回去
+  local tmin = tonumber(settings.tab_min_width) or 0
+  ov.tab_max_width = math.max(16, math.floor(tmin))
   local colors = themed_colors(settings.color_scheme)
   if colors then
     ov.colors = colors
@@ -649,8 +658,17 @@ local function exit_settings(window, pane, reopen_fn)
       { id = 'resume', label = '› 继续调整（先不保存）' },
     }, function(w2, p2, id)
       if id == 'save' then
+        -- 窗口大小只能靠“重载配置”下发到新窗口，其它项即时预览已经生效
+        local size_changed = (settings.initial_cols ~= saved_settings.initial_cols)
+          or (settings.initial_rows ~= saved_settings.initial_rows)
         if save_settings(w2) then
-          notify(w2, '设置已保存')
+          if size_changed then
+            notify(w2, string.format('设置已保存 · 新开的窗口按 %d × %d 打开',
+              settings.initial_cols, settings.initial_rows))
+            pcall(function() w2:perform_action(act.ReloadConfiguration, p2) end)
+          else
+            notify(w2, '设置已保存')
+          end
         end
       elseif id == 'discard' then
         local had_image = settings.background_image
@@ -889,12 +907,71 @@ function UI.background(window, pane)
     end)
   end, nil, settings_cancel(UI.background))
 end
+-- 默认窗口大小：WezTerm 没有“改当前窗口尺寸”的 API（win32 窗口尺寸由系统管），
+-- 所以这里改的是 initial_cols / initial_rows，只对之后新开的窗口生效。
+-- 行序写死，任何调整都不重排。
+local WINDOW_SIZES = {
+  { 120, 30 },
+  { 140, 30 },
+  { 160, 40 },
+  { 180, 48 },
+  { 200, 55 },
+}
+
+local function size_text(c, r) return string.format('%d × %d', c, r) end
+
+function UI.window_size(window, pane)
+  local cur_c, cur_r = settings.initial_cols, settings.initial_rows
+  local choices = {}
+  for _, sz in ipairs(WINDOW_SIZES) do
+    local is_cur = (sz[1] == cur_c and sz[2] == cur_r)
+    local is_def = (sz[1] == DEFAULT_SETTINGS.initial_cols and sz[2] == DEFAULT_SETTINGS.initial_rows)
+    choices[#choices + 1] = {
+      id = string.format('size::%d::%d', sz[1], sz[2]),
+      label = (is_cur and '● ' or '○ ') .. size_text(sz[1], sz[2]) .. (is_def and '（默认）' or ''),
+    }
+  end
+  choices[#choices + 1] = { id = 'custom', label = '› 自定义大小（输入 宽 × 高）…' }
+  choices[#choices + 1] = { id = 'back', label = '‹ 返回外观设置' }
+
+  local function apply(w, p, c, r)
+    settings.initial_cols = c
+    settings.initial_rows = r
+    notify(w, '默认窗口大小 ' .. size_text(c, r) .. '：保存后新开的窗口按这个尺寸')
+    reopen_menu(w, p, UI.window_size, 0.02)
+  end
+
+  open_menu(window, pane,
+    '默认窗口大小 · 当前 ' .. size_text(cur_c, cur_r) .. '（对新开的窗口生效）', choices,
+    function(w, p, id)
+      if id == 'back' then return UI.appearance(w, p) end
+      if id == 'custom' then
+        open_prompt(w, p,
+          '输入 宽 × 高（当前 ' .. size_text(cur_c, cur_r) .. '，例如 160x40；留空 = 取消）',
+          function(w2, p2, line)
+            local a, b = tostring(line):match('^%s*(%d+)%s*[xX×*%s]%s*(%d+)%s*$')
+            local c, r = tonumber(a), tonumber(b)
+            if not c or not r then
+              notify(w2, '没看懂这个尺寸，示例：160x40')
+              return reopen_menu(w2, p2, UI.window_size, 0.02)
+            end
+            c, r = clamp(c, 40, 500), clamp(r, 10, 200)
+            apply(w2, p2, c, r)
+          end)
+        return
+      end
+      local c, r = id:match('^size::(%d+)::(%d+)$')
+      if c then apply(w, p, tonumber(c), tonumber(r)) end
+    end, '↑↓ 选择 · Enter 确认 · 只影响之后新开的窗口 · h 返回', settings_cancel(UI.window_size))
+end
+
 function UI.appearance(window, pane)
   open_menu(window, pane, '外观设置（改动即时预览；「返回」逐级退出）', {
     { id = 'font', label = '› 字体大小：' .. string.format('%g', settings.font_size) },
     { id = 'opacity', label = '› 窗口不透明度：' .. string.format('%.2f', settings.window_background_opacity) },
     { id = 'theme', label = '› 主题配色：' .. settings.color_scheme },
     { id = 'bg', label = '› 背景图：' .. (settings.background_image == '' and '未设置' or settings.background_image) },
+    { id = 'size', label = '› 窗口大小：' .. size_text(settings.initial_cols, settings.initial_rows) .. '（新窗口）' },
     { id = 'back', label = '‹ 返回设置中心' },
   }, function(w, p, id)
     if id == 'font' then
@@ -905,6 +982,8 @@ function UI.appearance(window, pane)
       return UI.theme(w, p)
     elseif id == 'bg' then
       return UI.background(w, p)
+    elseif id == 'size' then
+      return UI.window_size(w, p)
     end
     return UI.home(w, p)
   end, nil, settings_cancel(UI.appearance))
@@ -992,6 +1071,33 @@ local function tab_title_of(tab)
   return title
 end
 
+-- 标签最小宽度：预设档位（行序写死）+ 显示文案
+local TAB_MIN_WIDTHS = { 6, 8, 10, 12, 16, 20 }
+
+local function tab_min_width_text()
+  local v = tonumber(settings.tab_min_width) or 0
+  if v <= 0 then return '默认（不设置）' end
+  return string.format('%d 格', v)
+end
+
+-- 标签最小宽度：WezTerm 没有这个选项，tab 的宽度跟着标题文本走，
+-- 所以唯一能“撑宽”的办法就是把标题用空格补到指定格数。返回 nil = 不接管，
+-- 由 WezTerm 自己算（所以“不设置”时观感和软件原样完全一致）。
+wezterm.on('format-tab-title', function(tab, tabs, panes, cfg, hover, max_width)
+  local min_w = tonumber(settings.tab_min_width) or 0
+  if min_w <= 0 then return nil end
+  local title = tab_title_of(tab)
+  if title == '' then title = ' ' end
+  local cap = math.floor(min_w)
+  if type(max_width) == 'number' and max_width > 0 then cap = math.min(cap, math.floor(max_width)) end
+  if cap <= 0 then return title end
+  if dw(title) > cap then
+    local ok, cut = pcall(function() return wezterm.truncate_right(title, cap) end)
+    if ok and type(cut) == 'string' and cut ~= '' then title = cut end
+  end
+  return pad_dw(title, cap)
+end)
+
 function UI.tabs(window, pane)
   local tab = window:active_tab()
   open_menu(window, pane, '标签页 · 当前标签：' .. (tab and tab_title_of(tab) or ''), {
@@ -999,6 +1105,7 @@ function UI.tabs(window, pane)
     { id = 'new', label = '› 新建标签' },
     { id = 'close', label = '› 关闭当前标签' },
     { id = 'nav', label = '标签导航（可视化选择）' },
+    { id = 'minw', label = '› 标签最小宽度：' .. tab_min_width_text() },
     { id = 'back', label = '‹ 返回设置中心' },
   }, function(w, p, id)
     if id == 'rename' then
@@ -1012,10 +1119,59 @@ function UI.tabs(window, pane)
       w:perform_action(act.CloseCurrentTab { confirm = true }, p)
     elseif id == 'nav' then
       w:perform_action(act.ShowTabNavigator, p)
+    elseif id == 'minw' then
+      return UI.tab_min_width(w, p)
     else
       UI.home(w, p)
     end
   end, nil, settings_cancel(UI.tabs))
+end
+
+-- 标签最小宽度：预设在档位上一格一格走，行序写死
+function UI.tab_min_width(window, pane)
+  local cur = tonumber(settings.tab_min_width) or 0
+  local choices = {
+    { id = 'default', label = (cur <= 0 and '● ' or '○ ') .. '默认（不设置，标题多宽就多宽）' },
+  }
+  for _, wd in ipairs(TAB_MIN_WIDTHS) do
+    choices[#choices + 1] = {
+      id = 'w::' .. wd,
+      label = (cur == wd and '● ' or '○ ') .. wd .. ' 格',
+    }
+  end
+  choices[#choices + 1] = { id = 'custom', label = '› 自定义宽度（输入格数）…' }
+  choices[#choices + 1] = { id = 'back', label = '‹ 返回标签页设置' }
+
+  local function apply(w, p, v)
+    settings.tab_min_width = v
+    apply_window_overrides(w)
+    notify(w, '标签最小宽度 ' .. tab_min_width_text())
+    reopen_menu(w, p, UI.tab_min_width, 0.02)
+  end
+
+  open_menu(window, pane,
+    '标签最小宽度 · 当前 ' .. tab_min_width_text() .. '（标题短时用空格撑到这么宽）',
+    choices, function(w, p, id)
+      if id == 'back' then return UI.tabs(w, p) end
+      if id == 'default' then return apply(w, p, 0) end
+      if id == 'custom' then
+        open_prompt(w, p, '标签最小宽度（格数，4–40；留空回车 = 不设置）', function(w2, p2, line)
+          line = (line or ''):gsub('%s', '')
+          if line == '' then
+            return apply(w2, p2, 0)
+          end
+          local n = tonumber(line)
+          if not n then
+            notify(w2, '没看懂这个格数，示例：12')
+            return reopen_menu(w2, p2, UI.tab_min_width, 0)
+          end
+          return apply(w2, p2, clamp(math.floor(n), 4, 40))
+        end)
+        return
+      end
+      local wd = id:match('^w::(%d+)$')
+      if wd then apply(w, p, tonumber(wd)) end
+    end, '↑↓ 选择 · Enter 确认 · h 返回', settings_cancel(UI.tab_min_width))
 end
 
 -- [1] 若写成 'bind:xxx'，则显示里用的是“快捷键配置”里的当前值
@@ -1274,8 +1430,8 @@ if settings.background_image ~= '' and file_exists(settings.background_image) th
   config.window_background_image = settings.background_image
 end
 
-config.initial_cols = 140
-config.initial_rows = 30
+config.initial_cols = settings.initial_cols
+config.initial_rows = settings.initial_rows
 
 -- 非活动窗格 略微去饱和并变暗
 config.inactive_pane_hsb = {
@@ -1284,6 +1440,12 @@ config.inactive_pane_hsb = {
 }
 
 -- 标签栏
+-- 标签最小宽度：WezTerm 没有 tab_min_width，撑宽只能靠把标题文本补空格（见 format-tab-title），
+-- 而补宽后还要保证 tab_max_width 不小于它，否则又被裁回 16 格。
+-- 设为 0（不设置）时这一行完全不写，tab_max_width 保持软件默认值。
+if (tonumber(settings.tab_min_width) or 0) > 0 then
+  config.tab_max_width = math.max(16, math.floor(settings.tab_min_width))
+end
 config.use_fancy_tab_bar = true
 config.enable_tab_bar = true
 config.hide_tab_bar_if_only_one_tab = settings.hide_tab_bar_if_only_one_tab
@@ -1295,7 +1457,13 @@ config.integrated_title_button_alignment = 'Right'
 config.integrated_title_button_color = 'Auto'
 
 -- 渲染
-config.front_end = 'WebGpu'
+-- 前端决定「窗口怎么把画面交给 Windows 合成」：
+--   OpenGL（ANGLE → D3D11，上游默认）：透明一直稳，DWM 合成时会正常带上 alpha
+--   WebGpu （DX12 交换链）：性能略好，但部分驱动 + DWM 组合下 alpha 会被拍平，
+--                          表现就是「有时透、有时不透」，而且跟下面那层是谁有关
+-- 这里默认用 OpenGL；如果你更想要 WebGpu 的帧率，把下面两行的注释对调即可。
+config.front_end = 'OpenGL'
+-- config.front_end = 'WebGpu'
 config.animation_fps = 60
 config.max_fps = 60
 config.scrollback_lines = 10000
@@ -1305,6 +1473,18 @@ config.visual_bell = {
   fade_in_duration_ms = 150,
   fade_out_function = 'EaseOut',
   fade_out_duration_ms = 150,
+}
+
+-- ------------------------------------------------------------------
+-- Claude Code 这类「备用屏 + 只写变化格子」的 TUI 在 Windows 上会花屏：
+-- WezTerm 的终端是 ConPTY 托管的，ConPTY 会把程序连续发出的“定位写”合并，
+-- 一旦合并出错，屏幕上就会残留上一帧的碎字；手动拖一下窗口（触发全屏重绘）才恢复。
+-- Claude Code 官方为此留了开关：让每帧都整屏重绘，而不是只发差量。
+-- 只对 claude 生效（别的程序根本不读这个变量），所以直接放进 pane 的环境里，
+-- 省得每次自己 export。详见 https://code.claude.com/docs/en/fullscreen
+-- ------------------------------------------------------------------
+config.set_environment_variables = {
+  CLAUDE_CODE_ALT_SCREEN_FULL_REPAINT = '1',
 }
 
 -- 默认 Shell（bash 用 -l 登录模式）
@@ -1539,20 +1719,15 @@ local function vim_inject(pane, text)
 end
 
 -- 把整页画出来，返回一整个字节串（一次注入，不闪）
--- 配色全部从当前主题推导：底色用主题 bg，标题/页脚用 bar 色，选中行用主题自己的 selection 色
+-- 只取“文字颜色”这一层：底色/透明度全部交给窗口自己的背景（见 vim_screen 里的说明），
+-- 所以这里不再准备 bg / sel_bg 这类会被画成不透明色块的颜色
 local function menu_palette()
   local s = cached_shades(settings.color_scheme) or {}
-  local sc = s.scheme or {}
   local function str(v) return type(v) == 'string' and v ~= '' end
   return {
-    bg = str(s.bg) and s.bg or '#1f2329',
     fg = str(s.fg) and s.fg or '#d0d4d8',
-    bar_bg = str(s.bar_bg) and s.bar_bg or '#161a1e',
     bar_fg = str(s.bar_fg) and s.bar_fg or '#9aa0a6',
     dim = str(s.dim_fg) and s.dim_fg or '#7a8086',
-    -- 选中行：优先主题自己的选区色，其次同色相浅一档
-    sel_bg = str(sc.selection_bg) and sc.selection_bg or (str(s.hover_bg) and s.hover_bg or '#3a4046'),
-    sel_fg = str(sc.selection_fg) and sc.selection_fg or (str(s.fg) and s.fg or '#ffffff'),
   }
 end
 
@@ -1566,6 +1741,9 @@ local SEARCH_ALIAS = {
   appearance = 'waiguan wg 外观 主题 字体 透明度 背景',
   behavior = 'xingwei xw 行为 标签栏 关闭确认 shell',
   tabs = 'biaoqian bq 标签页 重命名 新建 关闭',
+  minw = 'kuandu kd zuixiao zx biaoqian bq 宽度 标签 最小 撑宽 minw',
+  default = 'moren mr bu shezhi 默认 不设置',
+  custom = 'zidingyi zdy 自定义 输入',
   keys = 'kuaijie kjj 快捷键 一览',
   shortcuts = 'kuaijie kjj 快捷键 配置 自定义 恢复 默认',
   guide = 'shuoming sm 说明 帮助 guide help',
@@ -1579,6 +1757,7 @@ local SEARCH_ALIAS = {
   opacity = 'touming tm 透明度 不透明 opacity',
   theme = 'zhuti zt 主题 配色 颜色 theme',
   bg = 'beijing bj 背景 图片 background',
+  size = 'chuangkou ck chuangti chiti daxiao chicun 窗口 大小 尺寸 size',
   -- 快捷键配置页
   reset = 'huifu hf 恢复 默认 reset',
   vimmenu = 'vim jianpan jp 键 菜单 按键',
@@ -1779,8 +1958,10 @@ local function vim_screen(m)
     if first + vis - 1 > n then first = n - vis + 1 end
   end
 
-  -- 清屏时就把背景刷成主题底色（现代终端支持“带背景色擦除”），整屏不算太大
-  local buf = { '\27[?25l', '\27[H', bg_seq(t.bg) .. '\27[2J\27[0m' }
+  -- 清屏用「默认底色」：这样备用屏透出的是 WezTerm 窗口自己的背景
+  -- （主题底色 + window_background_opacity 透明度 + 背景图），跟配置窗口完全一致。
+  -- 不再自己刷一层主题色，否则页面会比窗口“更实”，看着像两块不同的东西。
+  local buf = { '\27[?25l', '\27[H', '\27[0m\27[2J' }
   -- put(行, 列, 文字, 前景/属性, 底色)
   local function put(r, c, text, style, bg)
     buf[#buf + 1] = string.format('\27[%d;%dH', r, c)
@@ -1825,9 +2006,9 @@ local function vim_screen(m)
   for _, h in ipairs(candidates) do
     if dw(h) <= room then hint = h; break end
   end
-  put(top, left, fg_seq(t.fg) .. '\27[1m' .. cell_pad(head_left, cols - dw(hint)), nil, t.bar_bg)
+  put(top, left, fg_seq(t.fg) .. '\27[1m' .. cell_pad(head_left, cols - dw(hint)), nil, nil)
   if hint ~= '' then
-    put(top, cols - dw(hint) + 1, fg_seq(t.bar_fg) .. '\27[2m' .. hint, nil, t.bar_bg)
+    put(top, cols - dw(hint) + 1, fg_seq(t.bar_fg) .. '\27[2m' .. hint, nil, nil)
   end
 
   -- 列表：序号列固定宽度，▶ 单占一格，所以所有文字严格对齐
@@ -1837,7 +2018,7 @@ local function vim_screen(m)
     local c = idx and m.choices[idx]
     if not c then break end
     if is_group(c) then
-      put(top + 1 + i, left, fg_seq(t.dim) .. '\27[2m' .. cell_pad('  ' .. label_of(c), panel_w), nil, t.bg)
+      put(top + 1 + i, left, fg_seq(t.dim) .. '\27[2m' .. cell_pad('  ' .. label_of(c), panel_w), nil, nil)
     else
       -- 序号显示“可见位置”，跟数字键 1-9 的语义一致
       local seq = vpos <= 9 and tostring(vpos) or ''
@@ -1846,10 +2027,12 @@ local function vim_screen(m)
       -- 行尾固定两格：一个 › 表示还能进入，再一个空格收边；宽度按实际字符宽度算，避免错位
       local tail = (enterable(c) and '›' or ' ') .. ' '
       local line = cell_pad(body, panel_w - dw(tail)) .. tail
+      -- 选中行用「反显」：底色仍透出窗口背景，看上去就像终端自己的选区，
+      -- 不再是贴一块不透明的色块
       if selected then
-        put(top + 1 + i, left, fg_seq(t.sel_fg) .. '\27[1m' .. line, nil, t.sel_bg)
+        put(top + 1 + i, left, '\27[7m\27[1m' .. line, nil, nil)
       else
-        put(top + 1 + i, left, fg_seq(t.fg) .. line, nil, t.bg)
+        put(top + 1 + i, left, fg_seq(t.fg) .. line, nil, nil)
       end
     end
   end
@@ -1858,13 +2041,14 @@ local function vim_screen(m)
   local drawn = math.max(0, math.min(n - first + 1, vis))
   if n == 0 then
     drawn = 1
-    put(top + 1, left, fg_seq(t.dim) .. '\27[2m' .. cell_pad('  （没有匹配项：中文请打拼音，如 zhuti / zt；Esc 清空）', panel_w), nil, t.bg)
+    put(top + 1, left, fg_seq(t.dim) .. '\27[2m' .. cell_pad('  （没有匹配项：中文请打拼音，如 zhuti / zt；Esc 清空）', panel_w), nil, nil)
   end
 
-  -- 列表没铺满的那几行也刷成底色：万一终端不支持“带背景色擦除”，这里兜住，仍然是满屏主题底
-  local blank = string.rep(' ', panel_w)
+  -- 列表没铺满的那几行也写一遍空格：万一终端不支持“带背景色擦除”，这里兜住，
+  -- 空格用的是默认底色，透出来的还是窗口背景
+  local blank = string.rep(' ', math.max(panel_w, cols))
   for r = top + 1 + drawn, list_bottom do
-    put(r, 1, blank, nil, t.bg)
+    put(r, 1, blank, nil, nil)
   end
 
   -- 最底下一行的搜索输入框：就在这一页里面，不弹任何浮层、不换页
@@ -1883,9 +2067,9 @@ local function vim_screen(m)
     end
     if dw(bar_hint) > cols - dw(field) - 1 then bar_hint = '' end
     local field_line = cell_pad(field, cols - dw(bar_hint))
-    put(rows, 1, field_line, fg_seq(t.fg) .. '\27[1m', t.bar_bg)
+    put(rows, 1, field_line, fg_seq(t.fg) .. '\27[1m', nil)
     if bar_hint ~= '' then
-      put(rows, cols - dw(bar_hint) + 1, fg_seq(t.bar_fg) .. '\27[2m' .. bar_hint, nil, t.bar_bg)
+      put(rows, cols - dw(bar_hint) + 1, fg_seq(t.bar_fg) .. '\27[2m' .. bar_hint, nil, nil)
     end
   end
 
